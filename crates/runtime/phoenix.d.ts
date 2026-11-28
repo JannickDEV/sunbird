@@ -1663,7 +1663,21 @@ declare namespace Phoenix {
     headers?: Record<string, string>;
     /// A string as it is, an `ArrayBuffer` or a view of one as its bytes, anything else as JSON.
     body?: string | ArrayBuffer | ArrayBufferView | object;
+    /// A `multipart/form-data` body instead of `body`, as a `FormData` would send, with its own
+    /// `Content-Type` header. For Discord uploads, pass `payload_json` and `files[n]` parts.
+    multipart?: MultipartPart[];
   }
+
+  /// A text field (`value`) or a file (`bytes`). Files without a `filename` are named `blob`, and
+  /// without a `contentType` are `application/octet-stream`.
+  type MultipartPart =
+    | { name: string; value: string; contentType?: string }
+    | {
+        name: string;
+        bytes: ArrayBuffer | ArrayBufferView;
+        filename?: string;
+        contentType?: string;
+      };
 
   interface FetchResponse {
     readonly status: number;

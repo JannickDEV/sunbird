@@ -201,7 +201,7 @@ A few notes from the type file are worth knowing before you start:
 - A replacement gateway payload is turned back into JSON, so numbers above 2^53 lose precision. Discord IDs in the typed payloads are strings.
 - Hooks and settings are removed when a plugin is turned off, reloaded, or uninstalled. If a plugin starts anything else, undo it in `phoenix.onUnload(...)` or with the remover a registration returned.
 - QuickJS is not a browser. Apart from the web names above, do not assume DOM or web globals such as `Blob` or `fetch` exist (use `phoenix.fetch`).
-- `fetch` and `phoenix.discord` responses have `arrayBuffer()` and `bytes()` for images and files, and a request body that is an `ArrayBuffer` or a typed array is sent as its bytes.
+- `fetch` and `phoenix.discord` responses have `arrayBuffer()` and `bytes()` for images and files, and a request body that is an `ArrayBuffer` or a typed array is sent as its bytes. A `multipart` list of `{ name, value }` fields and `{ name, bytes, filename, contentType }` files in the request options sends `multipart/form-data`, for uploads such as message attachments.
 
 ## How it works
 
