@@ -1,4 +1,5 @@
 pub mod background;
+mod clone;
 mod hooks;
 pub mod http;
 mod intercept;
@@ -311,7 +312,7 @@ unsafe impl<'js> JsLifetime<'js> for Registry<'js> {
 /// The web names each plugin gets as parameters of its own, in the order
 /// [`compile`] declares them: code ported from other client mods calls
 /// `setTimeout` or `console.log` as it would in a browser.
-const WEB_NAMES: [&str; 10] = [
+const WEB_NAMES: [&str; 11] = [
    "setTimeout",
    "clearTimeout",
    "setInterval",
@@ -322,6 +323,7 @@ const WEB_NAMES: [&str; 10] = [
    "console",
    "URL",
    "URLSearchParams",
+   "structuredClone",
 ];
 
 /// A plugin's source as the body of a function of its `phoenix` object and
@@ -352,6 +354,7 @@ fn web_names<'js>(
    timers::add_timers(ctx, plugin, &names)?;
    web::add_web(ctx, plugin, &names, &phoenix.get::<_, Object<'js>>("log")?)?;
    urls::add_urls(ctx, &names)?;
+   clone::add_clone(ctx, &names)?;
    WEB_NAMES.iter().map(|name| names.get(*name)).collect()
 }
 
@@ -1599,6 +1602,37 @@ mod tests {
          .map(|(text, _)| text)
          .unwrap(),
          "1,true"
+      );
+   }
+
+   /// Expected values come from Node 22's `structuredClone` on the same code.
+   #[test]
+   fn structured_clone_copies_as_node_does() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(
+         run_as(&engine, "clone", "const log = []; const shared = { n: 1 }; \
+            const src = { a: [1, , 3], d: new Date(5), r: /x+/gi, m: new Map([[shared, new Set([1, 2])]]), \
+               s: shared, u8: new Uint8Array([1, 2, 3]).subarray(1), big: 10n, e: new RangeError('boom'), \
+               nested: { deep: { x: 'y' } } }; \
+            src.self = src; \
+            const c = structuredClone(src); \
+            log.push(c !== src, c.self === c, c.a.length, 1 in c.a, c.d instanceof Date && c.d.getTime(), \
+               String(c.r), [...c.m.keys()][0] === c.s, [...[...c.m.values()][0]].join('+'), c.u8.join('+'), \
+               c.u8.byteOffset, c.u8.buffer.byteLength, typeof c.big, c.e instanceof RangeError && c.e.message, \
+               c.nested.deep.x, c.nested !== src.nested); \
+            for (const bad of [() => 1, Symbol('s'), Promise.resolve(), new URL('https://a.b'), \
+               { f() {} }]) { \
+               try { structuredClone(bad); log.push('cloned'); } catch (e) { log.push(e.name); } \
+            } \
+            log.push(structuredClone(undefined), structuredClone(null), structuredClone('t')); \
+            let deep = {}; for (let i = 0; i < 5000; i++) deep = { deep }; \
+            let copy = structuredClone(deep), levels = 0; while (copy.deep) { copy = copy.deep; levels++; } \
+            log.push(levels); \
+            return log.join();")
+         .map(|(text, _)| text)
+         .unwrap(),
+         "true,true,3,false,5,/x+/gi,true,1+2,2+3,1,3,bigint,boom,y,true,\
+          DataCloneError,DataCloneError,DataCloneError,DataCloneError,DataCloneError,,,t,5000"
       );
    }
 

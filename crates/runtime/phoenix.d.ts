@@ -1908,6 +1908,17 @@ declare const TextDecoder: {
 };
 declare const crypto: Phoenix.Crypto;
 declare const console: Phoenix.Console;
+/// A deep copy of plain objects, arrays, dates, regular expressions, maps, sets, errors,
+/// `ArrayBuffer`s and their views, keeping shared and circular references. Functions, symbols,
+/// promises, keys and URLs throw a `DataCloneError`. `transfer` is ignored.
+declare function structuredClone<T>(value: T, options?: { transfer?: unknown[] }): T;
+
+// Web globals QuickJS has itself, shared by every plugin.
+declare function atob(data: string): string;
+declare function btoa(data: string): string;
+declare function queueMicrotask(callback: () => void): void;
+declare const performance: { now(): number };
+
 // QuickJS's own, which `crypto.subtle` rejects with.
 interface DOMException extends Error {
   readonly code: number;
