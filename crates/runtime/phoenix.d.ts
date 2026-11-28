@@ -1834,6 +1834,47 @@ declare namespace Phoenix {
     ): Promise<CryptoKey>;
   }
 
+  /// A WHATWG `URL`. Setters that cannot apply leave the URL as it was, except `href`, which
+  /// throws a `TypeError` like the constructor.
+  interface URL {
+    href: string;
+    readonly origin: string;
+    protocol: string;
+    username: string;
+    password: string;
+    host: string;
+    hostname: string;
+    port: string;
+    pathname: string;
+    search: string;
+    hash: string;
+    /// The same object every time, and changes to it write the URL's query.
+    readonly searchParams: URLSearchParams;
+    toString(): string;
+    toJSON(): string;
+  }
+
+  /// A WHATWG `URLSearchParams`. Iterators are snapshots taken when they are made.
+  interface URLSearchParams extends Iterable<[string, string]> {
+    readonly size: number;
+    append(name: string, value: string): void;
+    delete(name: string, value?: string): void;
+    get(name: string): string | null;
+    getAll(name: string): string[];
+    has(name: string, value?: string): boolean;
+    set(name: string, value: string): void;
+    sort(): void;
+    toString(): string;
+    forEach(
+      callback: (value: string, name: string, params: URLSearchParams) => void,
+      thisArg?: unknown,
+    ): void;
+    entries(): IterableIterator<[string, string]>;
+    keys(): IterableIterator<string>;
+    values(): IterableIterator<string>;
+    [Symbol.iterator](): IterableIterator<[string, string]>;
+  }
+
   /// `log`, `info`, `debug`, `trace`, `warn` and `error` write the plugin's `phoenix.log` lines.
   interface Console {
     log(...args: unknown[]): void;
@@ -1868,3 +1909,21 @@ declare const TextDecoder: {
 };
 declare const crypto: Phoenix.Crypto;
 declare const console: Phoenix.Console;
+type URL = Phoenix.URL;
+declare const URL: {
+  new (url: string | Phoenix.URL, base?: string | Phoenix.URL): Phoenix.URL;
+  readonly prototype: Phoenix.URL;
+  canParse(url: string | Phoenix.URL, base?: string | Phoenix.URL): boolean;
+  parse(url: string | Phoenix.URL, base?: string | Phoenix.URL): Phoenix.URL | null;
+};
+type URLSearchParams = Phoenix.URLSearchParams;
+declare const URLSearchParams: {
+  new (
+    init?:
+      | string
+      | Phoenix.URLSearchParams
+      | Iterable<readonly [string, string]>
+      | Record<string, string | number | boolean>,
+  ): Phoenix.URLSearchParams;
+  readonly prototype: Phoenix.URLSearchParams;
+};

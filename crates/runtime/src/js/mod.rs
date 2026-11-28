@@ -8,6 +8,7 @@ mod settings;
 mod storage;
 mod subtle;
 mod timers;
+mod urls;
 pub mod web;
 
 use std::{
@@ -310,7 +311,7 @@ unsafe impl<'js> JsLifetime<'js> for Registry<'js> {
 /// The web names each plugin gets as parameters of its own, in the order
 /// [`compile`] declares them: code ported from other client mods calls
 /// `setTimeout` or `console.log` as it would in a browser.
-const WEB_NAMES: [&str; 8] = [
+const WEB_NAMES: [&str; 10] = [
    "setTimeout",
    "clearTimeout",
    "setInterval",
@@ -319,6 +320,8 @@ const WEB_NAMES: [&str; 8] = [
    "TextDecoder",
    "crypto",
    "console",
+   "URL",
+   "URLSearchParams",
 ];
 
 /// A plugin's source as the body of a function of its `phoenix` object and
@@ -348,6 +351,7 @@ fn web_names<'js>(
    let names = Object::new(ctx.clone())?;
    timers::add_timers(ctx, plugin, &names)?;
    web::add_web(ctx, plugin, &names, &phoenix.get::<_, Object<'js>>("log")?)?;
+   urls::add_urls(ctx, &names)?;
    WEB_NAMES.iter().map(|name| names.get(*name)).collect()
 }
 
@@ -1524,6 +1528,76 @@ mod tests {
             })();"),
          "false,AES-GCM,encrypt,,InvalidAccessError,TypeError,\
             [object Object],{\"name\":\"AES-GCM\",\"length\":128}"
+      );
+   }
+
+   /// Expected values come from Node 22's `URL` and `URLSearchParams` on the
+   /// same code.
+   #[test]
+   fn urls_follow_the_whatwg_standard_as_node_does() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(
+         run_as(&engine, "urls", "const log = []; \
+            const u = new URL('https://user:pw@Example.COM:8080/a/b/../c?x=1&y=2&x=3#frag'); \
+            log.push(u.href, u.origin, u.protocol, u.username, u.password, u.host, u.hostname, u.port, u.pathname, u.search, u.hash); \
+            log.push(u.searchParams.getAll('x').join('+'), u.searchParams.get('nope'), u.searchParams.size); \
+            u.searchParams.append('q', 'a b&c'); \
+            u.searchParams.delete('y'); \
+            log.push(u.search, u.href); \
+            u.search = '?k=v'; \
+            log.push(u.searchParams.get('k'), u.searchParams.has('x')); \
+            u.hash = ''; u.port = '443'; u.pathname = '/new path'; u.hostname = 'discord.com'; \
+            log.push(String(u), JSON.stringify({ u })); \
+            u.searchParams.delete('k'); \
+            log.push(u.href); \
+            log.push(new URL('../up?z', 'https://a.example/x/y/z').href, new URL('https://münchen.de/').host); \
+            log.push(URL.canParse('nope'), URL.canParse('/rel', 'https://a.b'), URL.parse('::'), u instanceof URL, u.searchParams instanceof URLSearchParams); \
+            try { new URL('/relative'); } catch (e) { log.push(e.name); } \
+            try { u.href = 'bad'; } catch (e) { log.push(e.name); } \
+            const p = new URLSearchParams('?b=2&a=1&b=3&c=%20x+y'); \
+            p.set('b', '9'); p.sort(); \
+            log.push(p.toString(), [...p].map((e) => e.join('=')).join(';'), [...p.keys()].join(), [...p.values()].join(), p.has('a', '2'), p.has('a', '1')); \
+            const seen = []; p.forEach((v, k) => seen.push(k + v)); log.push(seen.join()); \
+            log.push(new URLSearchParams({ one: 1, two: 'ü' }).toString(), new URLSearchParams([['x', 'y'], ['x', 'z']]).toString(), new URLSearchParams(new Map([['m', 'n']])).toString(), new URLSearchParams(p).toString()); \
+            log.push(new URL('discord://-/channels/1/2').pathname, new URL('mailto:a@b.c').pathname); \
+            return log.join('|');")
+         .map(|(text, _)| text)
+         .unwrap(),
+         "https://user:pw@example.com:8080/a/c?x=1&y=2&x=3#frag|https://example.com:8080|\
+          https:|user|pw|example.com:8080|example.com|8080|/a/c|?x=1&y=2&x=3|#frag|\
+          1+3||3|?x=1&x=3&q=a+b%26c|https://user:pw@example.com:8080/a/c?x=1&x=3&q=a+b%26c#frag|\
+          v|false|https://user:pw@discord.com/new%20path?k=v|{\"u\":\"https://user:pw@discord.com/new%20path?k=v\"}|\
+          https://user:pw@discord.com/new%20path|https://a.example/x/up?z|xn--mnchen-3ya.de|\
+          false|true||true|true|TypeError|TypeError|a=1&b=9&c=+x+y|a=1;b=9;c= x y|\
+          a,b,c|1,9, x y|false|true|a1,b9,c x y|one=1&two=%C3%BC|x=y&x=z|m=n|a=1&b=9&c=+x+y|\
+          /channels/1/2|a@b.c"
+      );
+   }
+
+   #[test]
+   fn url_prototypes_are_shared_frozen_and_typed() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(
+         run_as(&engine, "a", "'use strict'; const proto = Object.getPrototypeOf(new URL('https://a.b')); \
+            const results = []; \
+            for (const change of [() => { proto.leak = 1; }, () => { proto.toString = () => 'x'; }, \
+               () => { URLSearchParams.prototype.get = () => 'x'; }]) { \
+               try { change(); results.push('changed'); } catch (e) { results.push(e.name); } \
+            } \
+            try { proto.toString.call({}); } catch (e) { results.push(e.name); } \
+            try { Object.getOwnPropertyDescriptor(proto, 'href').get.call(new URLSearchParams()); } \
+            catch (e) { results.push(e.name); } \
+            return results.join();")
+         .map(|(text, _)| text)
+         .unwrap(),
+         "TypeError,TypeError,TypeError,TypeError,TypeError"
+      );
+      assert_eq!(
+         run_as(&engine, "b", "return [new URL('https://a.b/?q=1').searchParams.get('q'), \
+            URLSearchParams.prototype === Object.getPrototypeOf(new URL('https://c.d').searchParams)].join();")
+         .map(|(text, _)| text)
+         .unwrap(),
+         "1,true"
       );
    }
 
