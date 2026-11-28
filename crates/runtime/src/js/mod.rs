@@ -6,6 +6,7 @@ mod lockdown;
 pub mod messages;
 mod settings;
 mod storage;
+mod subtle;
 mod timers;
 pub mod web;
 
@@ -346,7 +347,7 @@ fn web_names<'js>(
 ) -> rquickjs::Result<Vec<Value<'js>>> {
    let names = Object::new(ctx.clone())?;
    timers::add_timers(ctx, plugin, &names)?;
-   web::add_web(ctx, &names, &phoenix.get::<_, Object<'js>>("log")?)?;
+   web::add_web(ctx, plugin, &names, &phoenix.get::<_, Object<'js>>("log")?)?;
    WEB_NAMES.iter().map(|name| names.get(*name)).collect()
 }
 
@@ -1324,6 +1325,206 @@ mod tests {
       assert_eq!(&uuid[14..15], "4");
       assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
       assert_ne!(uuid, run("return crypto.randomUUID();").unwrap());
+   }
+
+   /// Worker threads hand their results to whichever test takes them, so
+   /// tests that start workers take turns.
+   static WORKERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+   /// Settles the next `count` promises worker threads settle.
+   fn settle_workers(engine: &Engine, count: usize) {
+      let started = Instant::now();
+      let mut settled = 0;
+      while settled < count && started.elapsed() < Duration::from_secs(30) {
+         for (id, settlement) in background::unsettled() {
+            engine.settle(id, settlement);
+            settled += 1;
+         }
+         std::thread::sleep(Duration::from_millis(1));
+      }
+      assert_eq!(settled, count, "workers settled in time");
+   }
+
+   const SUBTLE: &str = "const log = []; phoenix.seen = () => log.join(','); \
+      const s = crypto.subtle; \
+      const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join(''); \
+      const unhex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16))); \
+      const utf8 = (t) => new TextEncoder().encode(t); \
+      const seq = (n, k = 0) => Uint8Array.from({ length: n }, (_, i) => (i * 7 + k) & 255); \
+      const fails = (p) => p.then(() => log.push('settled'), (e) => log.push(e.name));";
+
+   fn subtle_log(engine: &Engine, code: &str) -> String {
+      let (_, phoenix) = run_as(engine, "subtle", &format!("{SUBTLE} {code}")).unwrap();
+      seen(engine, &phoenix)
+   }
+
+   #[test]
+   fn subtle_digests_match_the_fips_vectors() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(
+         subtle_log(&engine, "for (const h of ['SHA-1', 'sha-256', { name: 'SHA-384' }, 'SHA-512']) \
+            s.digest(h, utf8('abc')).then((d) => log.push(hex(d)));"),
+         "a9993e364706816aba3e25717850c26c9cd0d89d,\
+            ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad,\
+            cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7,\
+            ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+      );
+      assert_eq!(
+         subtle_log(&engine, "fails(s.digest('MD5', utf8('abc'))); fails(s.digest('SHA-256', 'abc'));"),
+         "NotSupportedError,TypeError"
+      );
+   }
+
+   #[test]
+   fn subtle_hmac_matches_rfc_4231_and_node() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(
+         subtle_log(&engine, "(async () => { \
+            for (const hash of ['SHA-256', 'SHA-512']) { \
+            const key = await s.importKey('raw', utf8('Jefe'), { name: 'HMAC', hash }, false, ['sign', 'verify']); \
+            const mac = await s.sign('HMAC', key, utf8('what do ya want for nothing?')); \
+            log.push(hex(mac).slice(0, 16), await s.verify('HMAC', key, mac, utf8('what do ya want for nothing?')), \
+            await s.verify('HMAC', key, mac, utf8('what do ya want for nothing!'))); \
+            } \
+            const key = await s.importKey('raw', seq(32), { name: 'HMAC', hash: 'SHA-384' }, true, ['sign']); \
+            log.push(hex(await s.sign({ name: 'hmac' }, key, utf8('hello')))); \
+            const jwk = await s.exportKey('jwk', key); \
+            log.push(jwk.kty, jwk.alg, jwk.k, jwk.ext, jwk.key_ops.join('+')); \
+            log.push(key.type, key.extractable, key.algorithm.name, key.algorithm.hash.name, key.algorithm.length, key.usages.join('+')); \
+            const again = await s.importKey('jwk', jwk, { name: 'HMAC', hash: 'SHA-384' }, false, ['sign']); \
+            log.push(hex(await s.sign('HMAC', again, utf8('hello'))).slice(0, 8)); \
+            await fails(s.exportKey('raw', again)); \
+            await fails(s.verify('HMAC', again, new Uint8Array(48), utf8('hello'))); \
+            await fails(s.importKey('jwk', jwk, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])); \
+            await fails(s.importKey('raw', seq(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['encrypt'])); \
+            await fails(s.importKey('raw', seq(32), { name: 'HMAC', hash: 'SHA-256' }, false, [])); \
+            await fails(s.sign('HMAC', { type: 'secret' }, utf8('x'))); \
+            })();"),
+         "5bdcc146bf60754e,true,false,164b7a7bfcf819e2,true,false,\
+            c8f7e6130119d02fa4c11fe94f0f80b06e0ae91b5a7870495f9dc3e9fcb1e3aeee8e350c410e2b381ed63bdf7d4dc25b,\
+            oct,HS384,AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK-2vcTL0tk,true,sign,\
+            secret,true,HMAC,SHA-384,256,sign,c8f7e613,\
+            InvalidAccessError,InvalidAccessError,DataError,SyntaxError,SyntaxError,TypeError"
+      );
+   }
+
+   #[test]
+   fn subtle_aes_matches_nist_and_node() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(
+         subtle_log(&engine, "(async () => { \
+            const gcm = await s.importKey('raw', unhex('feffe9928665731c6d6a8f9467308308'), 'AES-GCM', false, ['encrypt', 'decrypt']); \
+            const plain = unhex('d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255'); \
+            const sealed = await s.encrypt({ name: 'AES-GCM', iv: unhex('cafebabefacedbaddecaf888') }, gcm, plain); \
+            log.push(hex(sealed).slice(0, 16), hex(sealed).slice(-32)); \
+            const opened = await s.decrypt({ name: 'AES-GCM', iv: unhex('cafebabefacedbaddecaf888') }, gcm, sealed); \
+            log.push(hex(opened) === hex(plain)); \
+            const bad = new Uint8Array(sealed); \
+            bad[0] ^= 1; \
+            await fails(s.decrypt({ name: 'AES-GCM', iv: unhex('cafebabefacedbaddecaf888') }, gcm, bad)); \
+            const g256 = await s.importKey('raw', seq(32, 1), { name: 'AES-GCM' }, true, ['encrypt', 'decrypt']); \
+            log.push(hex(await s.encrypt({ name: 'AES-GCM', iv: seq(16, 2), additionalData: utf8('aad') }, g256, utf8('secret message')))); \
+            const g192 = await s.importKey('raw', seq(24, 3), 'AES-GCM', true, ['encrypt']); \
+            log.push(hex(await s.encrypt({ name: 'AES-GCM', iv: seq(12, 4) }, g192, utf8('')))); \
+            const cbc = await s.importKey('raw', unhex('2b7e151628aed2a6abf7158809cf4f3c'), 'AES-CBC', false, ['encrypt', 'decrypt']); \
+            const block = await s.encrypt({ name: 'AES-CBC', iv: unhex('000102030405060708090a0b0c0d0e0f') }, cbc, unhex('6bc1bee22e409f96e93d7e117393172a')); \
+            log.push(hex(block).slice(0, 32), block.byteLength); \
+            log.push(hex(await s.decrypt({ name: 'AES-CBC', iv: unhex('000102030405060708090a0b0c0d0e0f') }, cbc, block))); \
+            const c256 = await s.importKey('raw', seq(32, 5), 'AES-CBC', true, ['encrypt']); \
+            log.push(hex(await s.encrypt({ name: 'AES-CBC', iv: seq(16, 6) }, c256, utf8('exactly sixteen!')))); \
+            const made = await s.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']); \
+            const raw = new Uint8Array(await s.exportKey('raw', made)); \
+            const jwk = await s.exportKey('jwk', made); \
+            log.push(raw.length, jwk.alg, made.algorithm.length); \
+            const back = await s.importKey('jwk', jwk, 'AES-GCM', false, ['decrypt']); \
+            const iv = crypto.getRandomValues(new Uint8Array(12)); \
+            log.push(new TextDecoder().decode(await s.decrypt({ name: 'AES-GCM', iv }, back, \
+            await s.encrypt({ name: 'AES-GCM', iv }, made, utf8('round trip'))))); \
+            await fails(s.encrypt({ name: 'AES-CBC', iv: seq(16) }, gcm, plain)); \
+            await fails(s.encrypt({ name: 'AES-GCM', iv: seq(12) }, back, plain)); \
+            await fails(s.encrypt({ name: 'AES-GCM', iv: seq(12), tagLength: 96 }, gcm, plain)); \
+            await fails(s.encrypt({ name: 'AES-GCM', iv: seq(8) }, gcm, plain)); \
+            await fails(s.encrypt({ name: 'AES-GCM' }, gcm, plain)); \
+            await fails(s.decrypt({ name: 'AES-CBC', iv: seq(16) }, cbc, seq(16))); \
+            await fails(s.importKey('raw', seq(20), 'AES-GCM', false, ['encrypt'])); \
+            await fails(s.generateKey({ name: 'AES-GCM', length: 100 }, false, ['encrypt'])); \
+            })();"),
+         "42831ec221777424,4d5c2af327cd64a62cf35abd2ba6fab4,true,OperationError,\
+            62d51a406e34dcfbd48deb9f7dae746f614bf45582ca9c63b94a5c4d5a54,\
+            0b50602c4b863671c35294f8756d7338,\
+            7649abac8119b246cee98e9b12e9197d,32,6bc1bee22e409f96e93d7e117393172a,\
+            8c5a17171e409d08bc6797e2dfa09a78ce462de7abac2c417e2c9ecce4b5e371,\
+            32,A256GCM,256,round trip,\
+            InvalidAccessError,InvalidAccessError,NotSupportedError,NotSupportedError,TypeError,\
+            OperationError,DataError,OperationError"
+      );
+   }
+
+   #[test]
+   fn subtle_pbkdf2_runs_on_workers_and_matches_rfc_6070_and_node() {
+      let _serial = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      let (_, phoenix) = run_as(&engine, "subtle", &format!(
+         "{SUBTLE} (async () => {{ \
+            const password = await s.importKey('raw', utf8('password'), 'PBKDF2', false, ['deriveBits']); \
+            log.push(password.algorithm.name, password.extractable); \
+            for (const iterations of [1, 2, 4096]) \
+            log.push(hex(await s.deriveBits({{ name: 'PBKDF2', salt: utf8('salt'), iterations, hash: 'SHA-1' }}, password, 160))); \
+            log.push(hex(await s.deriveBits({{ name: 'PBKDF2', salt: utf8('salt'), iterations: 1, hash: 'SHA-256' }}, password, 256))); \
+            const pw = await s.importKey('raw', utf8('pw'), 'PBKDF2', false, ['deriveBits', 'deriveKey']); \
+            log.push(hex(await s.deriveBits({{ name: 'PBKDF2', salt: utf8('salt'), iterations: 1000, hash: 'SHA-512' }}, pw, 256))); \
+            const key = await s.deriveKey({{ name: 'PBKDF2', salt: utf8('salt'), iterations: 1000, hash: 'SHA-256' }}, pw, \
+            {{ name: 'AES-GCM', length: 128 }}, true, ['encrypt', 'decrypt']); \
+            const jwk = await s.exportKey('jwk', key); \
+            log.push(jwk.k, jwk.alg, key.algorithm.length, key.usages.join('+')); \
+            }})().catch((e) => log.push(e.name, e.message));"
+      ))
+      .unwrap();
+      settle_workers(&engine, 6);
+      assert_eq!(
+         seen(&engine, &phoenix),
+         "PBKDF2,false,\
+            0c60c80f961f0e71f3a9b524af6012062fe037a6,\
+            ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957,\
+            4b007901b765489abead49d926f721d065a429c1,\
+            120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b,\
+            dba2956d5d8f05e6f06dc9732ca6037d32a4fcbcdde4b35e62594b632d059275,\
+            CjglNVXON_XHKmtwP5loFA,A128GCM,128,encrypt+decrypt"
+      );
+      assert_eq!(
+         subtle_log(&engine, "(async () => { \
+            const pw = await s.importKey('raw', utf8('pw'), 'PBKDF2', false, ['deriveBits']); \
+            const params = { name: 'PBKDF2', salt: utf8('salt'), iterations: 1, hash: 'SHA-256' }; \
+            await fails(s.importKey('raw', utf8('pw'), 'PBKDF2', true, ['deriveBits'])); \
+            await fails(s.deriveBits(params, pw, 12)); \
+            await fails(s.deriveBits({ ...params, iterations: 0 }, pw, 256)); \
+            await fails(s.deriveBits({ ...params, iterations: 1e9 }, pw, 256)); \
+            await fails(s.deriveKey(params, pw, { name: 'AES-GCM', length: 128 }, false, ['encrypt'])); \
+            await fails(s.deriveBits({ ...params, hash: 'MD5' }, pw, 256)); \
+            })();"),
+         "SyntaxError,OperationError,OperationError,OperationError,InvalidAccessError,\
+            NotSupportedError"
+      );
+   }
+
+   #[test]
+   fn subtle_keys_are_frozen_and_cannot_be_forged() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      assert_eq!(
+         subtle_log(&engine, "(async () => { \
+            const key = await s.importKey('raw', seq(16), 'AES-GCM', false, ['encrypt']); \
+            for (const change of [() => { key.extractable = true; }, () => { key.algorithm.name = 'HMAC'; }, \
+            () => { key.usages.push('decrypt'); }, () => { Object.getPrototypeOf(key).leak = 1; }]) { \
+            try { change(); } catch {} \
+            } \
+            log.push(key.extractable, key.algorithm.name, key.usages.join('+'), Object.getPrototypeOf(key).leak); \
+            await fails(s.exportKey('raw', key)); \
+            await fails(s.encrypt({ name: 'AES-GCM', iv: seq(12) }, Object.create(key), seq(4))); \
+            log.push(String(key), JSON.stringify(key.algorithm)); \
+            })();"),
+         "false,AES-GCM,encrypt,,InvalidAccessError,TypeError,\
+            [object Object],{\"name\":\"AES-GCM\",\"length\":128}"
+      );
    }
 
    #[test]

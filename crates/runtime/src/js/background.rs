@@ -45,6 +45,9 @@ impl Engine {
                }
                response_object(&ctx, &response).map(|object| Ok(object.into_value()))
             },
+            Settlement::Bytes(bytes) => {
+               rquickjs::ArrayBuffer::new(ctx.clone(), bytes).map(|bytes| Ok(bytes.into_value()))
+            },
             Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
             Settlement::Int(Err(err)) => Ok(Err(err)),
             Settlement::Text(Ok(text)) => {
@@ -85,6 +88,21 @@ pub enum Settlement {
    Int(Result<i32, String>),
    Rows(Result<store::Rows, store::StoreError>),
    Json(Result<Option<String>, store::StoreError>),
+   Bytes(Vec<u8>),
+}
+
+/// What worker threads produced while no runtime was started to settle it,
+/// for tests to settle on their own engine.
+#[cfg(test)]
+static UNSETTLED: std::sync::Mutex<Vec<(u64, Settlement)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn unsettled() -> Vec<(u64, Settlement)> {
+   std::mem::take(
+      &mut *UNSETTLED
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner),
+   )
 }
 
 /// Runs `work` on its own thread and returns a promise it settles. The
@@ -106,8 +124,17 @@ pub fn in_background<'js>(
       .insert(id, (owner.to_owned(), resolve, reject));
    std::thread::spawn(move || {
       let settlement = work();
-      if let Some(engine) = crate::engine() {
-         engine.settle(id, settlement);
+      match crate::engine() {
+         Some(engine) => engine.settle(id, settlement),
+         #[cfg(test)]
+         None => {
+            UNSETTLED
+               .lock()
+               .unwrap_or_else(std::sync::PoisonError::into_inner)
+               .push((id, settlement));
+         },
+         #[cfg(not(test))]
+         None => {},
       }
    });
    Ok(promise)

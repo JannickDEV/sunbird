@@ -16,6 +16,8 @@ use rquickjs::{
    function::Opt,
 };
 
+use crate::js::subtle;
+
 /// What `crypto.getRandomValues` fills at most in one call, as in browsers.
 const RANDOM_LIMIT: usize = 65_536;
 
@@ -156,10 +158,46 @@ fn random(ctx: &Ctx<'_>, length: usize) -> rquickjs::Result<Vec<u8>> {
    Ok(bytes)
 }
 
-/// `crypto.getRandomValues(view)` and `crypto.randomUUID()`, from the
-/// system's random source.
-fn crypto<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+/// Freezes `value` and every object its own properties and accessors hold,
+/// for objects the plugins share or a plugin must not change.
+pub fn freeze<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<()> {
+   let object = ctx.globals().get::<_, Object<'js>>("Object")?;
+   let freeze = object.get::<_, Function<'js>>("freeze")?;
+   let frozen = object.get::<_, Function<'js>>("isFrozen")?;
+   let descriptor = object.get::<_, Function<'js>>("getOwnPropertyDescriptor")?;
+   let own_keys = ctx
+      .globals()
+      .get::<_, Object<'js>>("Reflect")?
+      .get::<_, Function<'js>>("ownKeys")?;
+   let mut pending = vec![value.clone()];
+   while let Some(value) = pending.pop() {
+      if !value.is_object() || frozen.call::<_, bool>((value.clone(),))? {
+         continue;
+      }
+      freeze.call::<_, Value<'js>>((value.clone(),))?;
+      for key in own_keys
+         .call::<_, rquickjs::Array<'js>>((value.clone(),))?
+         .iter::<Value<'js>>()
+      {
+         let Some(found) = descriptor
+            .call::<_, Value<'js>>((value.clone(), key?))?
+            .into_object()
+         else {
+            continue;
+         };
+         for field in ["value", "get", "set"] {
+            pending.push(found.get(field)?);
+         }
+      }
+   }
+   Ok(())
+}
+
+/// `crypto.getRandomValues(view)`, `crypto.randomUUID()` and `crypto.subtle`
+/// for `plugin`.
+fn crypto<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let crypto = Object::new(ctx.clone())?;
+   crypto.set("subtle", subtle::subtle(ctx, plugin)?)?;
    crypto.set(
       "getRandomValues",
       Function::new(ctx.clone(), |ctx: Ctx<'js>, view: Value<'js>| {
@@ -255,16 +293,17 @@ fn console<'js>(ctx: &Ctx<'js>, log: &Object<'js>) -> rquickjs::Result<Object<'j
    Ok(console)
 }
 
-/// Adds `TextEncoder`, `TextDecoder`, `crypto` and `console` to `names`, the
-/// last writing through `log`, the plugin's `phoenix.log`.
+/// Adds `TextEncoder`, `TextDecoder`, `crypto` and `console` for `plugin` to
+/// `names`, the last writing through `log`, the plugin's `phoenix.log`.
 pub fn add_web<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    names: &Object<'js>,
    log: &Object<'js>,
 ) -> rquickjs::Result<()> {
    names.set("TextEncoder", text_encoder(ctx)?)?;
    names.set("TextDecoder", text_decoder(ctx)?)?;
-   names.set("crypto", crypto(ctx)?)?;
+   names.set("crypto", crypto(ctx, plugin)?)?;
    names.set("console", console(ctx, log)?)?;
    Ok(())
 }

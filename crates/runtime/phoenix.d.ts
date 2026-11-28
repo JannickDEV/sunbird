@@ -1703,12 +1703,135 @@ declare namespace Phoenix {
     | BigInt64Array
     | BigUint64Array;
 
-  /// Random values from the system's random source.
+  /// Random values from the system's random source, and `subtle`.
   interface Crypto {
     /// Fills `array` (at most 65536 bytes) and returns it.
     getRandomValues<T extends IntegerArray>(array: T): T;
     /// A random version 4 UUID.
     randomUUID(): `${string}-${string}-${string}-${string}-${string}`;
+    readonly subtle: SubtleCrypto;
+  }
+
+  type BufferSource = ArrayBuffer | ArrayBufferView;
+  type HashName = "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512";
+  type HashAlgorithm = HashName | { name: HashName };
+  type KeyUsage =
+    | "encrypt"
+    | "decrypt"
+    | "sign"
+    | "verify"
+    | "deriveKey"
+    | "deriveBits"
+    | "wrapKey"
+    | "unwrapKey";
+
+  /// A secret key. Its bytes stay in the runtime, and `exportKey` hands them out only when it was
+  /// made extractable.
+  interface CryptoKey {
+    readonly type: "secret";
+    readonly extractable: boolean;
+    readonly algorithm:
+      | {
+          readonly name: "HMAC";
+          readonly hash: { readonly name: HashName };
+          readonly length: number;
+        }
+      | { readonly name: "AES-GCM" | "AES-CBC"; readonly length: 128 | 192 | 256 }
+      | { readonly name: "PBKDF2" };
+    readonly usages: readonly KeyUsage[];
+  }
+
+  /// A secret JWK (`kty: "oct"`).
+  interface JsonWebKey {
+    kty: "oct";
+    k: string;
+    alg?: string;
+    ext?: boolean;
+    key_ops?: KeyUsage[];
+    use?: "sig" | "enc";
+  }
+
+  type HmacKeyAlgorithm = { name: "HMAC"; hash: HashAlgorithm; length?: number };
+  type AesKeyAlgorithm = { name: "AES-GCM" | "AES-CBC"; length: 128 | 192 | 256 };
+  /// `iv` is 12 or 16 bytes, and only 128-bit tags are supported.
+  type AesGcmParams = {
+    name: "AES-GCM";
+    iv: BufferSource;
+    additionalData?: BufferSource;
+    tagLength?: 128;
+  };
+  /// `iv` is 16 bytes. Data is padded with PKCS #7.
+  type AesCbcParams = { name: "AES-CBC"; iv: BufferSource };
+  /// At most 10000000 iterations, which run on a worker thread.
+  type Pbkdf2Params = {
+    name: "PBKDF2";
+    salt: BufferSource;
+    iterations: number;
+    hash: HashAlgorithm;
+  };
+
+  /// The Web Crypto subset encryption plugins use: digests, HMAC, AES-GCM, AES-CBC and PBKDF2 with
+  /// secret keys. Failures reject with an `Error` named like the web's `DOMException`
+  /// (`OperationError`, `InvalidAccessError`, `NotSupportedError`, `DataError`, `SyntaxError`), or
+  /// a `TypeError`.
+  interface SubtleCrypto {
+    digest(algorithm: HashAlgorithm, data: BufferSource): Promise<ArrayBuffer>;
+    importKey(
+      format: "raw",
+      keyData: BufferSource,
+      algorithm:
+        | "AES-GCM"
+        | "AES-CBC"
+        | "PBKDF2"
+        | HmacKeyAlgorithm
+        | { name: "AES-GCM" | "AES-CBC" | "PBKDF2" },
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
+    importKey(
+      format: "jwk",
+      keyData: JsonWebKey,
+      algorithm: "AES-GCM" | "AES-CBC" | HmacKeyAlgorithm | { name: "AES-GCM" | "AES-CBC" },
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
+    exportKey(format: "raw", key: CryptoKey): Promise<ArrayBuffer>;
+    exportKey(format: "jwk", key: CryptoKey): Promise<JsonWebKey>;
+    generateKey(
+      algorithm: HmacKeyAlgorithm | AesKeyAlgorithm,
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
+    sign(
+      algorithm: "HMAC" | { name: "HMAC" },
+      key: CryptoKey,
+      data: BufferSource,
+    ): Promise<ArrayBuffer>;
+    verify(
+      algorithm: "HMAC" | { name: "HMAC" },
+      key: CryptoKey,
+      signature: BufferSource,
+      data: BufferSource,
+    ): Promise<boolean>;
+    encrypt(
+      algorithm: AesGcmParams | AesCbcParams,
+      key: CryptoKey,
+      data: BufferSource,
+    ): Promise<ArrayBuffer>;
+    decrypt(
+      algorithm: AesGcmParams | AesCbcParams,
+      key: CryptoKey,
+      data: BufferSource,
+    ): Promise<ArrayBuffer>;
+    /// At most 65536 bits.
+    deriveBits(algorithm: Pbkdf2Params, baseKey: CryptoKey, length: number): Promise<ArrayBuffer>;
+    deriveKey(
+      algorithm: Pbkdf2Params,
+      baseKey: CryptoKey,
+      derivedKeyType: HmacKeyAlgorithm | AesKeyAlgorithm,
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
   }
 
   /// `log`, `info`, `debug`, `trace`, `warn` and `error` write the plugin's `phoenix.log` lines.

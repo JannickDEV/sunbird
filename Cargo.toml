@@ -25,10 +25,14 @@ license = "EUPL-1.2"
 version = "0.4.0"
 
 [workspace.dependencies]
+aes                     = "0.8"
+aes-gcm                 = { default-features = false, features = [ "aes", "alloc" ], version = "0.10" }
 android_logger          = { default-features = false, version = "0.15" }
+cbc                     = { features = [ "alloc" ], version = "0.1" }
 crc32fast               = "1"
 flub                    = "0.1"
 getrandom               = "0.4"
+hmac                    = "0.12"
 iced-x86                = { default-features = false, features = [
   "decoder",
   "instr_info",
@@ -42,6 +46,7 @@ memchr                  = "2"
 misstep                 = { features = [ "panic-hook", "pretty" ], version = "0.4.1" }
 object                  = { default-features = false, features = [ "elf", "macho", "pe", "read_core", "std" ], version = "0.41" }
 patcher                 = { path = "crates/patcher" }
+pbkdf2                  = { default-features = false, features = [ "hmac" ], version = "0.12" }
 phoenix-hook            = { path = "crates/hook" }
 phoenix-runtime         = { path = "crates/runtime" }
 phoenix-runtime-desktop = { path = "crates/runtime-desktop" }
@@ -55,6 +60,8 @@ rquickjs                = { features = [ "parallel" ], version = "0.14" }
 rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.43" }
 serde                   = { features = [ "derive" ], version = "1" }
 serde_json              = { features = [ "raw_value" ], version = "1" }
+sha1                    = { default-features = false, version = "0.10" }
+sha2                    = { default-features = false, version = "0.10" }
 sunhook-sys             = { git = "https://github.com/sunbird-tools/sunhook" }
 zip                     = { default-features = false, version = "9" }
 
