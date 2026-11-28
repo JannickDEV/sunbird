@@ -1355,7 +1355,8 @@ mod tests {
       const unhex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16))); \
       const utf8 = (t) => new TextEncoder().encode(t); \
       const seq = (n, k = 0) => Uint8Array.from({ length: n }, (_, i) => (i * 7 + k) & 255); \
-      const fails = (p) => p.then(() => log.push('settled'), (e) => log.push(e.name));";
+      const fails = (p) => p.then(() => log.push('settled'), \
+         (e) => log.push(e instanceof DOMException || e instanceof TypeError ? e.name : 'not ' + e.name));";
 
    fn subtle_log(engine: &Engine, code: &str) -> String {
       let (_, phoenix) = run_as(engine, "subtle", &format!("{SUBTLE} {code}")).unwrap();

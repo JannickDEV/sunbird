@@ -1771,9 +1771,8 @@ declare namespace Phoenix {
   };
 
   /// The Web Crypto subset encryption plugins use: digests, HMAC, AES-GCM, AES-CBC and PBKDF2 with
-  /// secret keys. Failures reject with an `Error` named like the web's `DOMException`
-  /// (`OperationError`, `InvalidAccessError`, `NotSupportedError`, `DataError`, `SyntaxError`), or
-  /// a `TypeError`.
+  /// secret keys. Failures reject with a `DOMException` (`OperationError`, `InvalidAccessError`,
+  /// `NotSupportedError`, `DataError`, `SyntaxError`) or a `TypeError`.
   interface SubtleCrypto {
     digest(algorithm: HashAlgorithm, data: BufferSource): Promise<ArrayBuffer>;
     importKey(
@@ -1909,6 +1908,14 @@ declare const TextDecoder: {
 };
 declare const crypto: Phoenix.Crypto;
 declare const console: Phoenix.Console;
+// QuickJS's own, which `crypto.subtle` rejects with.
+interface DOMException extends Error {
+  readonly code: number;
+}
+declare const DOMException: {
+  new (message?: string, name?: string): DOMException;
+  readonly prototype: DOMException;
+};
 type URL = Phoenix.URL;
 declare const URL: {
   new (url: string | Phoenix.URL, base?: string | Phoenix.URL): Phoenix.URL;

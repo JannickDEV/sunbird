@@ -299,8 +299,8 @@ impl<'js> JsClass<'js> for Key {
    }
 }
 
-/// A rejection as the web gives it: a `TypeError`, or an `Error` named like
-/// the `DOMException` a browser would reject with.
+/// A rejection as the web gives it: a `TypeError`, or the `DOMException` a
+/// browser would reject with.
 struct Failure {
    name:    &'static str,
    message: String,
@@ -340,6 +340,13 @@ fn rejection<'js>(ctx: &Ctx<'js>, failure: &Failure) -> rquickjs::Result<Value<'
          .get::<_, Constructor<'js>>("TypeError")?
          .construct((failure.message.as_str(),));
    }
+   if let Some(exception) = ctx
+      .globals()
+      .get::<_, Option<Constructor<'js>>>("DOMException")?
+   {
+      return exception.construct((failure.message.as_str(), failure.name));
+   }
+   // A `QuickJS` build without `DOMException` gets an `Error` of that name.
    let error = Exception::from_message(ctx.clone(), &failure.message)?.into_object();
    error.set("name", failure.name)?;
    Ok(error.into_value())
