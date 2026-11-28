@@ -961,6 +961,24 @@ declare namespace Phoenix {
     keys(): string[];
   }
 
+  /// The same store as `storage`, shaped like Vencord's `DataStore` and returning promises. Values
+  /// are stored as their JSON copies, so changing an object after `set` changes nothing stored, and
+  /// setting a value JSON drops (like `undefined`) deletes the key.
+  interface DataStore {
+    get<T = unknown>(key: string): Promise<T | undefined>;
+    set(key: string, value: unknown): Promise<void>;
+    /// Stores what `updater` returns for the current value, and resolves with the stored copy.
+    update<T = unknown>(key: string, updater: (old: T | undefined) => T): Promise<T>;
+    del(key: string): Promise<void>;
+    getMany<T = unknown>(keys: string[]): Promise<(T | undefined)[]>;
+    setMany(entries: [string, unknown][]): Promise<void>;
+    delMany(keys: string[]): Promise<void>;
+    clear(): Promise<void>;
+    keys(): Promise<string[]>;
+    values<T = unknown>(): Promise<T[]>;
+    entries<T = unknown>(): Promise<[string, T][]>;
+  }
+
   interface SpecBase {
     title: string;
     description?: string;
@@ -1030,6 +1048,7 @@ declare namespace Phoenix {
     readonly commands: Commands;
     readonly log: Log;
     readonly storage: Storage;
+    readonly dataStore: DataStore;
     readonly settings: Settings;
     /// Read-only SQL over Phoenix's own cache (`files/store/<account>/cache.sqlite`), at most
     /// 10000 rows. Arguments bind to `?` as text. Present with `gateway`.

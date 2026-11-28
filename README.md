@@ -172,7 +172,7 @@ Run `node web/tools/bundle-plugins.ts --out <dir> my-plugin` to bundle one plugi
 | `phoenix.ui` | Buttons, message accessories and actions, decorations, profile content, dialogs, pages, notifications, clipboard, and toasts. |
 | `phoenix.commands` | Slash commands in the message box. |
 | `phoenix.messages` | Local-only messages and interceptors for text you send. |
-| `phoenix.settings`, `phoenix.storage`, `phoenix.log` | Settings controls, per-plugin JSON storage, and log lines. |
+| `phoenix.settings`, `phoenix.storage`, `phoenix.dataStore`, `phoenix.log` | Settings controls, per-plugin JSON storage (`dataStore` is the same store with Vencord's promise-based `DataStore` methods), and log lines. |
 | `phoenix.stores` | Read-only SQL over Phoenix's local cache. |
 | `phoenix.discord` | Discord API calls in your session, plus request and response interceptors. |
 | `phoenix.fetch` | HTTP requests to other hosts. |

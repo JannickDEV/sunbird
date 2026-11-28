@@ -975,7 +975,9 @@ fn api<'js>(
    }
    api.set("platform", PLATFORM)?;
    api.set("log", log_object(ctx, plugin)?)?;
-   api.set("storage", storage(ctx, plugin)?)?;
+   let (storage, data_store) = storage(ctx, plugin)?;
+   api.set("storage", storage)?;
+   api.set("dataStore", data_store)?;
    api.set("settings", settings_object(ctx, plugin)?)?;
    let name = plugin.to_owned();
    api.set(
