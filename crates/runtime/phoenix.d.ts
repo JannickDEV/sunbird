@@ -961,6 +961,24 @@ declare namespace Phoenix {
     keys(): string[];
   }
 
+  /// The same store as `storage`, shaped like Vencord's `DataStore` and returning promises. Values
+  /// are stored as their JSON copies, so changing an object after `set` changes nothing stored, and
+  /// setting a value JSON drops (like `undefined`) deletes the key.
+  interface DataStore {
+    get<T = unknown>(key: string): Promise<T | undefined>;
+    set(key: string, value: unknown): Promise<void>;
+    /// Stores what `updater` returns for the current value, and resolves with the stored copy.
+    update<T = unknown>(key: string, updater: (old: T | undefined) => T): Promise<T>;
+    del(key: string): Promise<void>;
+    getMany<T = unknown>(keys: string[]): Promise<(T | undefined)[]>;
+    setMany(entries: [string, unknown][]): Promise<void>;
+    delMany(keys: string[]): Promise<void>;
+    clear(): Promise<void>;
+    keys(): Promise<string[]>;
+    values<T = unknown>(): Promise<T[]>;
+    entries<T = unknown>(): Promise<[string, T][]>;
+  }
+
   interface SpecBase {
     title: string;
     description?: string;
@@ -1030,6 +1048,7 @@ declare namespace Phoenix {
     readonly commands: Commands;
     readonly log: Log;
     readonly storage: Storage;
+    readonly dataStore: DataStore;
     readonly settings: Settings;
     /// Read-only SQL over Phoenix's own cache (`files/store/<account>/cache.sqlite`), at most
     /// 10000 rows. Arguments bind to `?` as text. Present with `gateway`.
@@ -1663,7 +1682,21 @@ declare namespace Phoenix {
     headers?: Record<string, string>;
     /// A string as it is, an `ArrayBuffer` or a view of one as its bytes, anything else as JSON.
     body?: string | ArrayBuffer | ArrayBufferView | object;
+    /// A `multipart/form-data` body instead of `body`, as a `FormData` would send, with its own
+    /// `Content-Type` header. For Discord uploads, pass `payload_json` and `files[n]` parts.
+    multipart?: MultipartPart[];
   }
+
+  /// A text field (`value`) or a file (`bytes`). Files without a `filename` are named `blob`, and
+  /// without a `contentType` are `application/octet-stream`.
+  type MultipartPart =
+    | { name: string; value: string; contentType?: string }
+    | {
+        name: string;
+        bytes: ArrayBuffer | ArrayBufferView;
+        filename?: string;
+        contentType?: string;
+      };
 
   interface FetchResponse {
     readonly status: number;
@@ -1703,12 +1736,175 @@ declare namespace Phoenix {
     | BigInt64Array
     | BigUint64Array;
 
-  /// Random values from the system's random source.
+  /// Random values from the system's random source, and `subtle`.
   interface Crypto {
     /// Fills `array` (at most 65536 bytes) and returns it.
     getRandomValues<T extends IntegerArray>(array: T): T;
     /// A random version 4 UUID.
     randomUUID(): `${string}-${string}-${string}-${string}-${string}`;
+    readonly subtle: SubtleCrypto;
+  }
+
+  type BufferSource = ArrayBuffer | ArrayBufferView;
+  type HashName = "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512";
+  type HashAlgorithm = HashName | { name: HashName };
+  type KeyUsage =
+    | "encrypt"
+    | "decrypt"
+    | "sign"
+    | "verify"
+    | "deriveKey"
+    | "deriveBits"
+    | "wrapKey"
+    | "unwrapKey";
+
+  /// A secret key. Its bytes stay in the runtime, and `exportKey` hands them out only when it was
+  /// made extractable.
+  interface CryptoKey {
+    readonly type: "secret";
+    readonly extractable: boolean;
+    readonly algorithm:
+      | {
+          readonly name: "HMAC";
+          readonly hash: { readonly name: HashName };
+          readonly length: number;
+        }
+      | { readonly name: "AES-GCM" | "AES-CBC"; readonly length: 128 | 192 | 256 }
+      | { readonly name: "PBKDF2" };
+    readonly usages: readonly KeyUsage[];
+  }
+
+  /// A secret JWK (`kty: "oct"`).
+  interface JsonWebKey {
+    kty: "oct";
+    k: string;
+    alg?: string;
+    ext?: boolean;
+    key_ops?: KeyUsage[];
+    use?: "sig" | "enc";
+  }
+
+  type HmacKeyAlgorithm = { name: "HMAC"; hash: HashAlgorithm; length?: number };
+  type AesKeyAlgorithm = { name: "AES-GCM" | "AES-CBC"; length: 128 | 192 | 256 };
+  /// `iv` is 12 or 16 bytes, and only 128-bit tags are supported.
+  type AesGcmParams = {
+    name: "AES-GCM";
+    iv: BufferSource;
+    additionalData?: BufferSource;
+    tagLength?: 128;
+  };
+  /// `iv` is 16 bytes. Data is padded with PKCS #7.
+  type AesCbcParams = { name: "AES-CBC"; iv: BufferSource };
+  /// At most 10000000 iterations, which run on a worker thread.
+  type Pbkdf2Params = {
+    name: "PBKDF2";
+    salt: BufferSource;
+    iterations: number;
+    hash: HashAlgorithm;
+  };
+
+  /// The Web Crypto subset encryption plugins use: digests, HMAC, AES-GCM, AES-CBC and PBKDF2 with
+  /// secret keys. Failures reject with a `DOMException` (`OperationError`, `InvalidAccessError`,
+  /// `NotSupportedError`, `DataError`, `SyntaxError`) or a `TypeError`.
+  interface SubtleCrypto {
+    digest(algorithm: HashAlgorithm, data: BufferSource): Promise<ArrayBuffer>;
+    importKey(
+      format: "raw",
+      keyData: BufferSource,
+      algorithm:
+        | "AES-GCM"
+        | "AES-CBC"
+        | "PBKDF2"
+        | HmacKeyAlgorithm
+        | { name: "AES-GCM" | "AES-CBC" | "PBKDF2" },
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
+    importKey(
+      format: "jwk",
+      keyData: JsonWebKey,
+      algorithm: "AES-GCM" | "AES-CBC" | HmacKeyAlgorithm | { name: "AES-GCM" | "AES-CBC" },
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
+    exportKey(format: "raw", key: CryptoKey): Promise<ArrayBuffer>;
+    exportKey(format: "jwk", key: CryptoKey): Promise<JsonWebKey>;
+    generateKey(
+      algorithm: HmacKeyAlgorithm | AesKeyAlgorithm,
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
+    sign(
+      algorithm: "HMAC" | { name: "HMAC" },
+      key: CryptoKey,
+      data: BufferSource,
+    ): Promise<ArrayBuffer>;
+    verify(
+      algorithm: "HMAC" | { name: "HMAC" },
+      key: CryptoKey,
+      signature: BufferSource,
+      data: BufferSource,
+    ): Promise<boolean>;
+    encrypt(
+      algorithm: AesGcmParams | AesCbcParams,
+      key: CryptoKey,
+      data: BufferSource,
+    ): Promise<ArrayBuffer>;
+    decrypt(
+      algorithm: AesGcmParams | AesCbcParams,
+      key: CryptoKey,
+      data: BufferSource,
+    ): Promise<ArrayBuffer>;
+    /// At most 65536 bits.
+    deriveBits(algorithm: Pbkdf2Params, baseKey: CryptoKey, length: number): Promise<ArrayBuffer>;
+    deriveKey(
+      algorithm: Pbkdf2Params,
+      baseKey: CryptoKey,
+      derivedKeyType: HmacKeyAlgorithm | AesKeyAlgorithm,
+      extractable: boolean,
+      usages: KeyUsage[],
+    ): Promise<CryptoKey>;
+  }
+
+  /// A WHATWG `URL`. Setters that cannot apply leave the URL as it was, except `href`, which
+  /// throws a `TypeError` like the constructor.
+  interface URL {
+    href: string;
+    readonly origin: string;
+    protocol: string;
+    username: string;
+    password: string;
+    host: string;
+    hostname: string;
+    port: string;
+    pathname: string;
+    search: string;
+    hash: string;
+    /// The same object every time, and changes to it write the URL's query.
+    readonly searchParams: URLSearchParams;
+    toString(): string;
+    toJSON(): string;
+  }
+
+  /// A WHATWG `URLSearchParams`. Iterators are snapshots taken when they are made.
+  interface URLSearchParams extends Iterable<[string, string]> {
+    readonly size: number;
+    append(name: string, value: string): void;
+    delete(name: string, value?: string): void;
+    get(name: string): string | null;
+    getAll(name: string): string[];
+    has(name: string, value?: string): boolean;
+    set(name: string, value: string): void;
+    sort(): void;
+    toString(): string;
+    forEach(
+      callback: (value: string, name: string, params: URLSearchParams) => void,
+      thisArg?: unknown,
+    ): void;
+    entries(): IterableIterator<[string, string]>;
+    keys(): IterableIterator<string>;
+    values(): IterableIterator<string>;
+    [Symbol.iterator](): IterableIterator<[string, string]>;
   }
 
   /// `log`, `info`, `debug`, `trace`, `warn` and `error` write the plugin's `phoenix.log` lines.
@@ -1745,3 +1941,40 @@ declare const TextDecoder: {
 };
 declare const crypto: Phoenix.Crypto;
 declare const console: Phoenix.Console;
+/// A deep copy of plain objects, arrays, dates, regular expressions, maps, sets, errors,
+/// `ArrayBuffer`s and their views, keeping shared and circular references. Functions, symbols,
+/// promises, keys and URLs throw a `DataCloneError`. `transfer` is ignored.
+declare function structuredClone<T>(value: T, options?: { transfer?: unknown[] }): T;
+
+// Web globals QuickJS has itself, shared by every plugin.
+declare function atob(data: string): string;
+declare function btoa(data: string): string;
+declare function queueMicrotask(callback: () => void): void;
+declare const performance: { now(): number };
+
+// QuickJS's own, which `crypto.subtle` rejects with.
+interface DOMException extends Error {
+  readonly code: number;
+}
+declare const DOMException: {
+  new (message?: string, name?: string): DOMException;
+  readonly prototype: DOMException;
+};
+type URL = Phoenix.URL;
+declare const URL: {
+  new (url: string | Phoenix.URL, base?: string | Phoenix.URL): Phoenix.URL;
+  readonly prototype: Phoenix.URL;
+  canParse(url: string | Phoenix.URL, base?: string | Phoenix.URL): boolean;
+  parse(url: string | Phoenix.URL, base?: string | Phoenix.URL): Phoenix.URL | null;
+};
+type URLSearchParams = Phoenix.URLSearchParams;
+declare const URLSearchParams: {
+  new (
+    init?:
+      | string
+      | Phoenix.URLSearchParams
+      | Iterable<readonly [string, string]>
+      | Record<string, string | number | boolean>,
+  ): Phoenix.URLSearchParams;
+  readonly prototype: Phoenix.URLSearchParams;
+};

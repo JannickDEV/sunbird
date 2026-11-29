@@ -6,17 +6,25 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+aes          = { workspace = true }
+aes-gcm      = { workspace = true }
+cbc          = { workspace = true }
 crc32fast    = { workspace = true }
 flub         = { workspace = true }
 getrandom    = { workspace = true }
+hmac         = { workspace = true }
 log          = { workspace = true }
 memchr       = { workspace = true }
+pbkdf2       = { workspace = true }
 phoenix-hook = { workspace = true }
 phoenix-sigs = { workspace = true }
 rquickjs     = { workspace = true }
 rusqlite     = { optional = true, workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
+sha1         = { workspace = true }
+sha2         = { workspace = true }
+url          = { workspace = true }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 # rquickjs-sys ships pregenerated bindings for desktop triples only.

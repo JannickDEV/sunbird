@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use rquickjs::{
+   Array,
    ArrayBuffer,
    Ctx,
    Exception,
@@ -73,20 +74,135 @@ pub fn response_object<'js>(
    Ok(object)
 }
 
-/// A fetch-style `{method, headers, body}`. A string body is sent as it is, an
-/// `ArrayBuffer` or a view of one as its bytes, and anything else as JSON.
+/// A fetch-style `{method, headers, body, multipart}`. A string body is sent as
+/// it is, an `ArrayBuffer` or a view of one as its bytes, and anything else as
+/// JSON. `multipart` sends `multipart/form-data` instead, as a `FormData` body
+/// would.
 struct Init {
-   method:  String,
-   headers: Vec<(String, String)>,
-   body:    Option<Vec<u8>>,
+   method:    String,
+   headers:   Vec<(String, String)>,
+   body:      Option<Vec<u8>>,
+   multipart: bool,
+}
+
+/// One part of a `multipart/form-data` body: a text field, or a file with
+/// the name and type a `File` would give it.
+#[derive(Debug, PartialEq, Eq)]
+struct Part {
+   name:         String,
+   content:      Vec<u8>,
+   filename:     Option<String>,
+   content_type: Option<String>,
+}
+
+impl Part {
+   fn read<'js>(ctx: &Ctx<'js>, part: &Object<'js>) -> rquickjs::Result<Self> {
+      let Some(name) = part.get::<_, Option<String>>("name")? else {
+         return Err(Exception::throw_type(
+            ctx,
+            "each multipart part needs a name",
+         ));
+      };
+      let value = part.get::<_, Value<'js>>("value")?;
+      let bytes = part.get::<_, Value<'js>>("bytes")?;
+      let (content, file) = match (value.as_string(), bytes_of(&bytes)?) {
+         (Some(text), None) if bytes.is_undefined() => (text.to_string()?.into_bytes(), false),
+         (None, Some(bytes)) if value.is_undefined() => (bytes, true),
+         _ => {
+            return Err(Exception::throw_type(
+               ctx,
+               &format!(
+                  "multipart part {name} needs either a string value or bytes (an ArrayBuffer or \
+                   a view of one)"
+               ),
+            ));
+         },
+      };
+      let filename = part.get::<_, Option<String>>("filename")?;
+      let content_type = part.get::<_, Option<String>>("contentType")?;
+      if content_type
+         .as_deref()
+         .is_some_and(|kind| kind.contains(['\r', '\n']))
+      {
+         return Err(Exception::throw_type(
+            ctx,
+            "a content type cannot span lines",
+         ));
+      }
+      Ok(Self {
+         name,
+         content,
+         // Browsers name a file part without a name "blob", and Discord
+         // drops attachments without a filename.
+         filename: filename.or_else(|| file.then(|| "blob".to_owned())),
+         content_type: content_type.or_else(|| file.then(|| "application/octet-stream".to_owned())),
+      })
+   }
+}
+
+/// A field name or filename as browsers quote it in `Content-Disposition`.
+fn quoted(text: &str) -> String {
+   text
+      .replace('"', "%22")
+      .replace('\r', "%0D")
+      .replace('\n', "%0A")
+}
+
+fn encode_multipart(parts: &[Part], boundary: &str) -> Vec<u8> {
+   let mut body = Vec::new();
+   for part in parts {
+      body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+      let mut disposition = format!(
+         "Content-Disposition: form-data; name=\"{}\"",
+         quoted(&part.name)
+      );
+      if let Some(filename) = &part.filename {
+         use std::fmt::Write as _;
+         let _ = write!(disposition, "; filename=\"{}\"", quoted(filename));
+      }
+      body.extend_from_slice(disposition.as_bytes());
+      body.extend_from_slice(b"\r\n");
+      if let Some(kind) = &part.content_type {
+         body.extend_from_slice(format!("Content-Type: {kind}\r\n").as_bytes());
+      }
+      body.extend_from_slice(b"\r\n");
+      body.extend_from_slice(&part.content);
+      body.extend_from_slice(b"\r\n");
+   }
+   body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+   body
+}
+
+/// A random boundary no part contains.
+fn boundary(ctx: &Ctx<'_>, parts: &[Part]) -> rquickjs::Result<String> {
+   loop {
+      let mut bytes = [0; 16];
+      getrandom::fill(&mut bytes).map_err(|err| {
+         Exception::throw_internal(ctx, &format!("the system's random source failed: {err}"))
+      })?;
+      let boundary = bytes
+         .iter()
+         .fold("----phoenix".to_owned(), |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
+         });
+      if !parts
+         .iter()
+         .any(|part| memchr::memmem::find(&part.content, boundary.as_bytes()).is_some())
+      {
+         return Ok(boundary);
+      }
+   }
 }
 
 impl Init {
    fn read<'js>(ctx: &Ctx<'js>, init: Option<Object<'js>>) -> rquickjs::Result<Self> {
       let mut out = Self {
-         method:  "GET".to_owned(),
-         headers: Vec::new(),
-         body:    None,
+         method:    "GET".to_owned(),
+         headers:   Vec::new(),
+         body:      None,
+         multipart: false,
       };
       let Some(init) = init else {
          return Ok(out);
@@ -100,12 +216,45 @@ impl Init {
             .collect::<rquickjs::Result<_>>()?;
       }
       out.set_body(ctx, init.get("body")?)?;
+      if let Some(parts) = init.get::<_, Option<Array<'js>>>("multipart")? {
+         out.set_multipart(ctx, &parts)?;
+      }
       Ok(out)
+   }
+
+   fn set_multipart<'js>(&mut self, ctx: &Ctx<'js>, parts: &Array<'js>) -> rquickjs::Result<()> {
+      if self.body.is_some() {
+         return Err(Exception::throw_type(
+            ctx,
+            "a request has a body or multipart, not both",
+         ));
+      }
+      let parts = parts
+         .iter::<Object<'js>>()
+         .map(|part| Part::read(ctx, &part?))
+         .collect::<rquickjs::Result<Vec<_>>>()?;
+      let boundary = boundary(ctx, &parts)?;
+      self
+         .headers
+         .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+      self.headers.push((
+         "Content-Type".to_owned(),
+         format!("multipart/form-data; boundary={boundary}"),
+      ));
+      self.body = Some(encode_multipart(&parts, &boundary));
+      self.multipart = true;
+      Ok(())
    }
 
    fn set_body<'js>(&mut self, ctx: &Ctx<'js>, body: Value<'js>) -> rquickjs::Result<()> {
       if body.is_undefined() || body.is_null() {
          return Ok(());
+      }
+      if self.multipart {
+         return Err(Exception::throw_type(
+            ctx,
+            "a request has a body or multipart, not both",
+         ));
       }
       if let Some(text) = body.as_string() {
          self.body = Some(text.to_string()?.into_bytes());
@@ -145,6 +294,7 @@ pub fn start_fetch<'js>(
       method,
       headers,
       body,
+      ..
    } = Init::read(ctx, init)?;
    let request = fetch::Request {
       url,
@@ -305,6 +455,64 @@ mod tests {
          let init = Init::read(&ctx, Some(init)).unwrap();
          (init.body, init.headers)
       })
+   }
+
+   #[test]
+   fn multipart_bodies_encode_fields_and_files() {
+      let (body, headers) = body_of(
+         "({ method: 'POST', headers: { 'content-type': 'text/plain', 'X-A': '1' }, multipart: [ \
+          { name: 'payload_json', value: '{\"content\":\"hi\"}', contentType: 'application/json' \
+          }, { name: 'files[0]', bytes: new Uint8Array([0, 255, 13, 10]), filename: 'a\"b.png', \
+          contentType: 'image/png' }, { name: 'raw', bytes: new Uint8Array([1]).buffer }, { name: \
+          'note', value: 'line\\r\\nnext' } ] })",
+      );
+      let kind = &headers
+         .iter()
+         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+         .unwrap()
+         .1;
+      assert_eq!(headers.len(), 2);
+      let boundary = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
+      assert_eq!(boundary.len(), "----phoenix".len() + 32);
+      let mut expected = Vec::new();
+      for chunk in [
+         &b"--B\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\
+            Content-Type: application/json\r\n\r\n{\"content\":\"hi\"}\r\n"[..],
+         b"--B\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"a%22b.png\"\r\n\
+            Content-Type: image/png\r\n\r\n\x00\xff\r\n\r\n",
+         b"--B\r\nContent-Disposition: form-data; name=\"raw\"; filename=\"blob\"\r\n\
+            Content-Type: application/octet-stream\r\n\r\n\x01\r\n",
+         b"--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline\r\nnext\r\n",
+         b"--B--\r\n",
+      ] {
+         expected.extend_from_slice(chunk);
+      }
+      let (mut wanted, mut rest) = (Vec::new(), &expected[..]);
+      while let Some(at) = memchr::memmem::find(rest, b"--B") {
+         wanted.extend_from_slice(&rest[..at]);
+         wanted.extend_from_slice(format!("--{boundary}").as_bytes());
+         rest = &rest[at + 3..];
+      }
+      wanted.extend_from_slice(rest);
+      assert_eq!(body.unwrap(), wanted);
+   }
+
+   #[test]
+   fn multipart_parts_are_checked() {
+      let runtime = Runtime::new().unwrap();
+      let context = Context::full(&runtime).unwrap();
+      context.with(|ctx| {
+         for code in [
+            "({ body: 'x', multipart: [] })",
+            "({ multipart: [{ value: 'no name' }] })",
+            "({ multipart: [{ name: 'both', value: 'a', bytes: new Uint8Array(1) }] })",
+            "({ multipart: [{ name: 'neither' }] })",
+            "({ multipart: [{ name: 'n', value: 'a', contentType: 'text/plain\\r\\nX: y' }] })",
+         ] {
+            let init: Object<'_> = ctx.eval(code).unwrap();
+            assert!(Init::read(&ctx, Some(init)).is_err(), "{code}");
+         }
+      });
    }
 
    #[test]
