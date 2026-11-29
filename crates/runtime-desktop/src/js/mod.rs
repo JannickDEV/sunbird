@@ -1,6 +1,7 @@
 //! The desktop share of the `phoenix` object: `phoenix.ui` and message
 //! accessories, and `phoenix.native` for the console.
 
+pub mod commands;
 pub mod fonts;
 pub mod native;
 pub mod themes;
@@ -32,12 +33,16 @@ use crate::{
    },
    double_click,
    emoji,
-   js::ui::{
-      DesktopAccessory,
-      DesktopAction,
-      DesktopMember,
+   js::{
+      commands::Registered,
+      ui::{
+         DesktopAccessory,
+         DesktopAction,
+         DesktopMember,
+      },
    },
    members::Place,
+   server_tooltip,
    shortcuts,
    sidebar,
    spotify::{
@@ -58,6 +63,8 @@ pub struct Desktop<'js> {
    pub members:          RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageHeaderDecoration` callbacks.
    pub headers:          RefCell<Vec<DesktopMember<'js>>>,
+   /// `phoenix.ui.addServerTooltip` callbacks.
+   pub server_tooltips:  RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` callbacks.
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
@@ -87,6 +94,8 @@ pub struct Desktop<'js> {
    pub hidden_counts:    RefCell<Vec<(u64, String, Count)>>,
    /// `phoenix.ui.disableCallIdle` holds by id and plugin.
    pub idle_off:         RefCell<Vec<(u64, String, Timer)>>,
+   /// `phoenix.commands.register` commands by lowercase name.
+   pub commands:         RefCell<HashMap<String, Registered<'js>>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -104,10 +113,23 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
    type Changed<'to> = Desktop<'to>;
 }
 
-/// Drops the accessories, member decorations, context menu actions, open page
-/// callbacks, banners, emoji pick handlers, hidden counts, call idle holds,
-/// sidebar collapses, header and composer buttons and shortcuts `name`
-/// registered and redraws Discord without them.
+/// Drops the server tooltip lines `name` added, and repaints the tooltip on
+/// screen without them.
+fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
+   let mut tooltips = registry.server_tooltips.borrow_mut();
+   let before = tooltips.len();
+   tooltips.retain(|entry| entry.plugin != name);
+   if tooltips.len() != before {
+      server_tooltip::set_active_count(tooltips.len());
+      server_tooltip::clear_cache();
+   }
+}
+
+/// Drops the accessories, member decorations, server tooltip lines, context
+/// menu actions, open page callbacks, banners, emoji pick handlers, hidden
+/// counts, call idle holds, sidebar collapses, header and composer buttons and
+/// shortcuts `name` registered and redraws Discord without them.
+#[expect(clippy::too_many_lines, reason = "one cleanup per kind of registration")]
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
@@ -121,6 +143,8 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       accessories::invalidate_discord_windows();
    }
    drop(list);
+
+   unload_server_tooltips(&registry, name);
 
    for place in [Place::Members, Place::Headers] {
       let mut decorations = registry.decorations(place).borrow_mut();
@@ -221,6 +245,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    off.retain(|(_, plugin, _)| plugin != name);
    call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
 
+   commands::unload(&registry, name);
    fonts::unload(name);
    themes::unload(name);
 }
