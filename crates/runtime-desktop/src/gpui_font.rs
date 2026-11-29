@@ -29,7 +29,7 @@ pub fn is_supported() -> bool {
    hook::installed()
 }
 
-pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &phoenix_sigs::index::Index<'_>) {
+pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    hook::install(image, ix);
 }
 
@@ -320,10 +320,7 @@ mod hook {
    };
 
    use phoenix_hook::image::Image;
-   use phoenix_sigs::{
-      index::Index,
-      locate,
-   };
+   use phoenix_sigs::locate;
 
    use super::FONTS;
    use crate::gpui::SharedString;
@@ -351,18 +348,15 @@ mod hook {
       }
    }
 
-   /// `SharedString` tags, as [`SharedString`] documents them. Below `STATIC`
-   /// the tag is the length of text stored inline after it.
-   const STATIC: u8 = 0x18;
-   const ARC: u8 = 0x19;
-
    pub(super) fn installed() -> bool {
       ORIGINAL.get().is_some()
    }
 
-   pub(super) fn install(image: &Image<'static>, ix: &Index<'_>) {
-      let func = match locate::resolve_font(ix) {
-         Ok(func) => func.start,
+   pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let func = match crate::located::get("locate::resolve_font", || {
+         locate::resolve_font(ix).map(|func| func.start)
+      }) {
+         Ok(func) => func,
          Err(err) => {
             log::warn!("desktop fonts: {err}, fonts disabled");
             return;
@@ -389,15 +383,17 @@ mod hook {
    ///
    /// `family` is a live `SharedString`.
    unsafe fn text(family: &SharedString) -> Option<&str> {
+      // `SharedString` tags, as [`SharedString`] documents them. Below `STATIC`
+      // the tag is the length of text stored inline after it.
       let (bytes, len) = match family.tag {
          // `gg sans` and its siblings are short enough to sit inline.
-         len @ 0..STATIC => {
+         len @ 0..SharedString::STATIC => {
             let inline = std::ptr::from_ref(family).cast::<u8>().wrapping_add(1);
             (inline, len.into())
          },
-         STATIC => (family.ptr, family.len),
+         SharedString::STATIC => (family.ptr, family.len),
          // SAFETY: an `Arc<str>`'s bytes follow its two counts.
-         ARC => (unsafe { family.ptr.add(16) }, family.len),
+         SharedString::ARC => (unsafe { family.ptr.add(16) }, family.len),
          _ => return None,
       };
       if bytes.is_null() || len > 256 {
